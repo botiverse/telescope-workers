@@ -163,6 +163,14 @@ package. An async encoder is fine. Without `compress`, the library uses `Compres
 runtime supports it (`nativeZstdAvailable()` tells you). Otherwise it uses gzip, which ScopeDB also accepts.
 `resolveEncoding(options)` gives the encoding an append will use.
 
+**Why the synchronous call is fine.** In Node.js, the callback form `zstdCompress` runs on a background thread pool.
+A Worker isolate has no such pool, so `node:zlib`'s asynchronous functions compress on the same thread and then call
+back. They take the same CPU time and hold the thread just as long. The cost is small. On log-like NDJSON, the
+default zstd level compresses about 2 MB in under 3 ms (about 9:1), and gzip takes about 12 ms on the same data. An
+append is at most 4 MiB before compression. Compression also runs in the flush, inside `ctx.waitUntil`, after the
+response has gone back to the sender. It can delay other requests on the same isolate by a few milliseconds and does
+not add latency to the request being answered.
+
 ### Mappings
 
 A mapping is an object from destination column to rule, the same as in a TeleScope YAML config:
