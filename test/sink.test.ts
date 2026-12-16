@@ -1,6 +1,6 @@
 // createSink: buffering, flushing, the OTLP/HTTP receiver and the tail path.
 import { describe, expect, it, vi } from 'vitest';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { createSink, type SinkOptions } from '../src/sink';
 import { MappingConfigError } from '../src/mapping';
 import { fakeCtx, fakeScopeDB } from './helpers';
@@ -26,6 +26,20 @@ describe('createSink', () => {
       logs: { database: 'tel', schema: 'telemetry', table: 'logs' }, traces: { database: 'tel', schema: 'telemetry', table: 'spans' },
       metrics: { database: 'tel', schema: 'other', table: 'points' },
     });
+  });
+
+  it('an unknown encoding, or zstd without an encoder, fails at creation', () => {
+    expect(() => setup({ encoding: 'br' as never })).toThrow(/encoding must be one of zstd, gzip, identity/);
+    expect(() => setup({ encoding: 'zstd' })).toThrow(/needs a `compress` function/);
+  });
+
+  it('zstd through a compress function', async () => {
+    const { sink, db } = setup({ compress: (b) => zstdCompressSync(b) });
+    const { ctx, done } = fakeCtx();
+    await sink.ingest(ctx, 'logs', LOGS);
+    await done();
+    expect(db.calls[0]!.headers.get('content-encoding')).toBe('zstd');
+    expect(db.calls[0]!.rows[0]).toMatchObject({ message: 'hello' });
   });
 
   it('an invalid mapping fails at creation', () => {
@@ -122,7 +136,8 @@ describe('handleOtlpRequest', () => {
     const st = async (req: Request, o?: { maxBodyBytes?: number }) => (await sink.handleOtlpRequest(req, ctx, o)).status;
     expect(await st(post('/v1/other', '{}'))).toBe(404);
     expect(await st(new Request('https://collector/v1/logs'))).toBe(405);
-    expect(await st(post('/v1/logs', '', { 'content-type': 'application/x-protobuf' }))).toBe(415);
+    expect(await st(post('/v1/logs', '', { 'content-type': 'text/plain' }))).toBe(415);
+    expect(await st(post('/v1/logs', '{}', { 'content-type': 'application/json', 'content-encoding': 'zstd' }))).toBe(415);
     expect(await st(post('/v1/logs', '{nope'))).toBe(400);
     expect(await st(post('/v1/logs', JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ traceId: 'zz' }] }] }] })))).toBe(400);
     expect(await st(post('/v1/logs', JSON.stringify(LOGS)), { maxBodyBytes: 10 })).toBe(413);

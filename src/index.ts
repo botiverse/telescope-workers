@@ -1,11 +1,15 @@
 // Copyright 2026 telescope-workers authors. Licensed under the Apache License, Version 2.0.
 //
 // telescope-workers: ScopeDB TeleScope's OTLP -> ScopeDB row mapping (ported from TeleScope v0.4.1), a ScopeDB
-// ingest client, a Workers tail-consumer adapter and a buffered sink, with no runtime dependencies.
+// ingest client (zstd / gzip), an OTLP/HTTP protobuf decoder, a Workers tail-consumer adapter and a buffered sink, with no runtime dependencies.
 
 // OTLP/HTTP JSON -> TeleScope telemetry records
 export { SIGNALS, OtlpDecodeError, otlpToRecords, logRecords, spanRecords, metricRecords, anyValue, attributesToMap } from './otlp.js';
 export type { Signal, TelemetryRecord } from './otlp.js';
+
+// OTLP/HTTP protobuf -> the OTLP/HTTP JSON shape
+export { decodeOtlpProtobuf, encodeExportResponse, encodeRpcStatus, DEFAULT_MAX_PROTOBUF_BYTES, DEFAULT_MAX_PROTOBUF_DEPTH } from './protobuf.js';
+export type { ProtobufDecodeOptions } from './protobuf.js';
 
 // records -> rows by a TeleScope mapping
 export {
@@ -20,8 +24,8 @@ export { goJSON, goFormatG } from './gojson.js';
 export type { GoValue } from './gojson.js';
 
 // ScopeDB ingest
-export { ingestRows, appendNdjson, ndjsonBatches, ingestUrl, parseTableRef, DEFAULT_MAX_ROWS, DEFAULT_MAX_BYTES } from './scopedb.js';
-export type { BatchLimits, IngestResult, NdjsonBatch, ScopeDBOptions, TableRef } from './scopedb.js';
+export { ingestRows, appendNdjson, ndjsonBatches, ingestUrl, parseTableRef, nativeZstdAvailable, resolveEncoding, DEFAULT_MAX_ROWS, DEFAULT_MAX_BYTES } from './scopedb.js';
+export type { BatchLimits, Compressor, ContentEncoding, IngestResult, NdjsonBatch, ScopeDBOptions, TableRef } from './scopedb.js';
 
 // Workers tail consumer
 export { tailToOtlpLogs, parseTraceparent, cutBytes } from './tail.js';

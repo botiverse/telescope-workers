@@ -11,7 +11,8 @@
 import { DEFAULT_MAPPINGS, DEFAULT_SCHEMA, DEFAULT_TABLES } from './defaults.js';
 import { compileMapping, otlpToRows, type Mapping, type MappingPlan, type Row } from './mapping.js';
 import { SIGNALS, OtlpDecodeError, type Signal } from './otlp.js';
-import { DEFAULT_MAX_ROWS, ingestRows, parseTableRef, type IngestResult, type ScopeDBOptions, type TableRef } from './scopedb.js';
+import { DEFAULT_MAX_ROWS, ingestRows, parseTableRef, resolveEncoding, type IngestResult, type ScopeDBOptions, type TableRef } from './scopedb.js';
+import { decodeOtlpProtobuf, encodeExportResponse, encodeRpcStatus } from './protobuf.js';
 import { tailToOtlpLogs, type TailOptions } from './tail.js';
 
 /** What the sink needs from the invocation: Workers' ExecutionContext satisfies it. */
@@ -61,20 +62,26 @@ export interface IngestSummary {
 export interface OtlpRequestOptions {
   /** Largest accepted body (after decompression), default 4 MiB. */
   maxBodyBytes?: number;
+  /** Deepest protobuf message nesting accepted, default 64. */
+  maxProtobufDepth?: number;
 }
 
 export interface Sink {
   readonly tables: Readonly<Record<Signal, TableRef>>;
-  /** An OTLP/HTTP JSON export request -> rows -> buffer. Throws OtlpDecodeError for a malformed body. */
+  /**
+   * An OTLP/HTTP JSON export request (parsed), or the output of decodeOtlpProtobuf, -> rows -> buffer. Throws
+   * OtlpDecodeError for a malformed body.
+   */
   ingest(ctx: WaitUntil, signal: Signal, body: unknown): Promise<IngestSummary>;
   /** Rows (already mapped) -> buffer. Returns how many were buffered. */
   enqueue(ctx: WaitUntil, signal: Signal, rows: readonly Row[]): number;
   /** A tail() handler's events -> log rows -> buffer. */
   tail(ctx: WaitUntil, events: readonly unknown[], options?: TailOptions): Promise<IngestSummary>;
   /**
-   * An OTLP/HTTP receiver: POST /v1/logs, /v1/traces, /v1/metrics with a JSON body (gzip or deflate
-   * Content-Encoding accepted). Answers as OTLP/HTTP does: 200 with an (optionally partial-success) JSON response,
-   * 400 malformed, 404 unknown path, 405 not POST, 413 too large, 415 protobuf or another content type.
+   * An OTLP/HTTP receiver: POST /v1/logs, /v1/traces, /v1/metrics with a JSON (application/json) or protobuf
+   * (application/x-protobuf) body, gzip or deflate Content-Encoding accepted. Answers as OTLP/HTTP does, in the
+   * request's content type: 200 with an (optionally partial-success) export response, 400 malformed, 404 unknown
+   * path, 405 not POST, 413 too large, 415 another content type or content encoding.
    */
   handleOtlpRequest(request: Request, ctx: WaitUntil, options?: OtlpRequestOptions): Promise<Response>;
   /** Sends everything buffered now. */
@@ -86,6 +93,7 @@ export interface Sink {
 const PATHS: Record<string, Signal> = { '/v1/logs': 'logs', '/v1/traces': 'traces', '/v1/metrics': 'metrics' };
 const REJECTED: Record<Signal, string> = { logs: 'rejectedLogRecords', traces: 'rejectedSpans', metrics: 'rejectedDataPoints' };
 const tableName = (t: TableRef) => `${t.database}.${t.schema}.${t.table}`;
+const JSON_TYPE = 'application/json', PROTOBUF_TYPE = 'application/x-protobuf';
 
 export function createSink(options: SinkOptions): Sink {
   const o = options;
@@ -94,7 +102,9 @@ export function createSink(options: SinkOptions): Sink {
   const maxRows = o.maxRows ?? DEFAULT_MAX_ROWS, maxBuffered = o.maxBufferedRows ?? 10_000;
   const flushMs = Math.max(0, Math.min(Number(o.flushMs ?? 1000) || 0, 30_000));
   const report = o.onError ?? ((e: SinkError) => console.error(`telescope-workers: ${e.table}: ${e.rows} rows not written: ${e.message}`));
-  const db: ScopeDBOptions = { endpoint: o.endpoint, apiKey: o.apiKey, encoding: o.encoding, timeoutMs: o.timeoutMs, fetch: o.fetch, maxBytes: o.maxBytes, maxRows };
+  // resolved once: an unknown encoding, or zstd without an encoder, fails here rather than on every flush
+  const encoding = resolveEncoding(o);
+  const db: ScopeDBOptions = { endpoint: o.endpoint, apiKey: o.apiKey, encoding, compress: o.compress, timeoutMs: o.timeoutMs, fetch: o.fetch, maxBytes: o.maxBytes, maxRows };
   const buffers: Record<Signal, Row[]> = { logs: [], traces: [], metrics: [] };
   let timer: Promise<IngestResult[]> | null = null;
 
@@ -138,18 +148,27 @@ export function createSink(options: SinkOptions): Sink {
     if (!signal) return status(404, 'not found');
     if (request.method !== 'POST') return status(405, 'method not allowed', { allow: 'POST' });
     const type = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
-    if (type !== 'application/json') return status(415, 'only application/json (OTLP/HTTP JSON) is supported');
-    const text = await readBody(request, ro.maxBodyBytes ?? 4 * 1024 * 1024);
-    if (typeof text === 'number') return status(text, text === 413 ? 'request body too large' : 'bad request body');
-    let body: unknown;
-    try { body = JSON.parse(text); } catch { return status(400, 'invalid JSON'); }
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return status(400, 'invalid OTLP request');
+    if (type !== JSON_TYPE && type !== PROTOBUF_TYPE) return status(415, `content type must be ${JSON_TYPE} or ${PROTOBUF_TYPE}`);
+    const proto = type === PROTOBUF_TYPE, fail = (code: number, message: string) => status(code, message, {}, proto);
+    const maxBytes = ro.maxBodyBytes ?? 4 * 1024 * 1024;
+    const bytes = await readBody(request, maxBytes);
+    if (typeof bytes === 'number') return fail(bytes, bytes === 413 ? 'request body too large' : bytes === 415 ? 'unsupported content encoding' : 'bad request body');
     let r: IngestSummary;
-    try { r = await ingest(ctx, signal, body); } catch (e) {
-      if (e instanceof OtlpDecodeError) return status(400, e.message);
+    try {
+      let body: unknown;
+      if (proto) body = decodeOtlpProtobuf(signal, bytes, { maxBytes, maxDepth: ro.maxProtobufDepth });
+      else {
+        try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { return fail(400, 'invalid JSON'); }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'invalid OTLP request');
+      }
+      r = await ingest(ctx, signal, body);
+    } catch (e) {
+      if (e instanceof OtlpDecodeError) return fail(400, e.message);
       throw e;
     }
-    const out = r.rejected ? { partialSuccess: { [REJECTED[signal]]: String(r.rejected), errorMessage: r.errors.join('; ') } } : {};
+    const rejected = r.rejected ? { rejected: r.rejected, errorMessage: r.errors.join('; ') } : null;
+    if (proto) return new Response(encodeExportResponse(rejected), { status: 200, headers: { 'content-type': PROTOBUF_TYPE } });
+    const out = rejected ? { partialSuccess: { [REJECTED[signal]]: String(rejected.rejected), errorMessage: rejected.errorMessage } } : {};
     return Response.json(out, { status: 200 });
   }
 
@@ -167,18 +186,20 @@ export function createSink(options: SinkOptions): Sink {
   };
 }
 
-/** OTLP/HTTP error responses carry a google.rpc.Status; JSON here. */
-function status(code: number, message: string, headers: Record<string, string> = {}): Response {
-  return Response.json({ code: code === 404 ? 5 : code === 413 ? 8 : 3, message }, { status: code, headers });
+/** OTLP/HTTP error responses carry a google.rpc.Status, in protobuf for a protobuf request, else in JSON. */
+function status(code: number, message: string, headers: Record<string, string> = {}, proto = false): Response {
+  const grpc = code === 404 ? 5 : code === 413 ? 8 : 3; // NOT_FOUND, RESOURCE_EXHAUSTED, INVALID_ARGUMENT
+  if (proto) return new Response(encodeRpcStatus(grpc, message), { status: code, headers: { ...headers, 'content-type': PROTOBUF_TYPE } });
+  return Response.json({ code: grpc, message }, { status: code, headers });
 }
 
-/** The body as text (decompressed if gzip/deflate), or an HTTP status: 413 too large, 415 unknown encoding. */
-async function readBody(req: Request, max: number): Promise<string | number> {
+/** The body bytes (decompressed if gzip/deflate), or an HTTP status: 400 corrupt, 413 too large, 415 unknown encoding. */
+async function readBody(req: Request, max: number): Promise<Uint8Array | number> {
   const enc = (req.headers.get('content-encoding') ?? 'identity').trim().toLowerCase();
   if (enc !== 'identity' && enc !== 'gzip' && enc !== 'deflate') return 415;
   const len = Number(req.headers.get('content-length') ?? 0);
   if (enc === 'identity' && len > max) return 413;
-  if (!req.body) return '';
+  if (!req.body) return new Uint8Array(0);
   let stream: ReadableStream<Uint8Array> = req.body;
   if (enc !== 'identity') stream = stream.pipeThrough(new DecompressionStream(enc as 'gzip' | 'deflate') as unknown as ReadableWritablePair<Uint8Array, Uint8Array>);
   const reader = stream.getReader(), chunks: Uint8Array[] = [];
@@ -197,5 +218,5 @@ async function readBody(req: Request, max: number): Promise<string | number> {
   const all = new Uint8Array(size);
   let off = 0;
   for (const c of chunks) { all.set(c, off); off += c.byteLength; }
-  return new TextDecoder().decode(all);
+  return all;
 }

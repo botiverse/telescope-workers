@@ -7,12 +7,15 @@ Write OpenTelemetry data from a Cloudflare Worker to [ScopeDB](https://scopedb.i
 This library is a TypeScript port of that step, made for Workers: a pure library with no runtime dependencies. It
 runs on the Web APIs Workers provide (`fetch`, `crypto.subtle`, `CompressionStream`). It contains:
 
-- **OTLP to rows**: OTLP/HTTP JSON (`resourceLogs`, `resourceSpans`, `resourceMetrics`) becomes TeleScope's
-  telemetry records, then rows by a TeleScope mapping. The output matches TeleScope's byte for byte (see
+- **OTLP to rows**: OTLP/HTTP JSON or protobuf (`resourceLogs`, `resourceSpans`, `resourceMetrics`) becomes
+  TeleScope's telemetry records, then rows by a TeleScope mapping. The output matches TeleScope's byte for byte (see
   [Parity](#parity-with-telescope)).
+- **OTLP/HTTP protobuf decoder**: a small hand-written wire-format reader for the OTLP export requests (no protobuf
+  library). It gives the same object the JSON path parses, so both paths make identical rows.
 - **Mapping**: the same rule language as `signals.<signal>.mapping` in a TeleScope config. The default is the mapping
   TeleScope ships for the v0.2 table schema.
-- **ScopeDB ingest client**: NDJSON appends to `/v1/catalog/databases/<db>/schemas/<schema>/tables/<table>/ingest`.
+- **ScopeDB ingest client**: NDJSON appends to `/v1/catalog/databases/<db>/schemas/<schema>/tables/<table>/ingest`,
+  compressed with zstd (as TeleScope sends them) or gzip. See [zstd](#zstd).
 - **Tail consumer adapter**: a Worker's `tail()` events (console output, exceptions, failed invocations) become OTLP
   log records with OpenTelemetry semantic-convention attributes.
 - **`createSink`**: an in-isolate buffer that flushes with `ctx.waitUntil`, and a ready OTLP/HTTP receiver.
@@ -33,7 +36,7 @@ export default {
       apiKey: env.SCOPEDB_API_KEY, // secret
       database: 'telemetry', // tables: telemetry.otel.logs, .traces, .metrics
     });
-    // POST /v1/logs, /v1/traces, /v1/metrics with OTLP/HTTP JSON
+    // POST /v1/logs, /v1/traces, /v1/metrics with OTLP/HTTP JSON or protobuf
     return sink.handleOtlpRequest(request, ctx);
   },
   async tail(events, env, ctx) {
@@ -45,16 +48,17 @@ export default {
 
 The library never reads `env`. The caller passes credentials in. Keep them in Wrangler secrets
 (`wrangler secret put SCOPEDB_API_KEY`), never in `wrangler.jsonc`. [`examples/worker/`](examples/worker) is a
-complete sink Worker. It has a bearer-token check on the OTLP endpoint, a redaction hook, and a producer config with
-`tail_consumers`.
+complete sink Worker. It has a bearer-token check on the OTLP endpoint, a redaction hook, zstd appends through
+`node:zlib`, and a producer config with `tail_consumers`.
 
 ### Lower-level pieces
 
 ```ts
-import { compileMapping, otlpToRows, DEFAULT_MAPPINGS, ingestRows, tailToOtlpLogs } from 'telescope-workers';
+import { compileMapping, otlpToRows, DEFAULT_MAPPINGS, decodeOtlpProtobuf, ingestRows, tailToOtlpLogs } from 'telescope-workers';
 
 const plan = compileMapping('traces', DEFAULT_MAPPINGS.traces); // compile once; throws MappingConfigError
 const { rows, failed, errors } = await otlpToRows(plan, otlpJsonBody); // throws OtlpDecodeError on a bad body
+const body = decodeOtlpProtobuf('traces', protobufBytes); // the same object as JSON.parse of the JSON form
 const result = await ingestRows(
   { endpoint, apiKey },
   { database: 'telemetry', schema: 'otel', table: 'traces' },
@@ -83,7 +87,8 @@ every call. `otlpToRecords(signal, body)` returns the telemetry records (the `re
 | `maxRows` | `1000` | Rows per append. When a signal's buffer reaches this, it is flushed at once. |
 | `maxBytes` | 4 MiB | Uncompressed NDJSON bytes per append. A single larger row is dropped. |
 | `maxBufferedRows` | `10000` | Rows buffered per signal. More rows than this are dropped and reported. |
-| `encoding` | `gzip` | `gzip` or `identity`. |
+| `encoding` | `zstd` if available, else `gzip` | `zstd`, `gzip` or `identity`: the append's `Content-Encoding`. zstd is available when `compress` is given or the runtime's `CompressionStream` supports zstd. `zstd` without either fails at `createSink`. |
+| `compress` | none | A zstd encoder, `(bytes: Uint8Array) => Uint8Array \| ArrayBuffer` (or a promise of one). See [zstd](#zstd). |
 | `timeoutMs` | `20000` | Timeout per append. |
 | `fetch` | global `fetch` | For tests, or to route through a service binding. |
 | `tail` | `{}` | Default `TailOptions` for `sink.tail()`. |
@@ -94,18 +99,69 @@ The sink has these methods:
 - `ingest(ctx, signal, body)`: maps an OTLP body and buffers the rows.
 - `enqueue(ctx, signal, rows)`: buffers rows you already mapped.
 - `tail(ctx, events, options?)`: maps tail events and buffers the rows.
-- `handleOtlpRequest(request, ctx, { maxBodyBytes? })`: an OTLP/HTTP receiver.
+- `handleOtlpRequest(request, ctx, { maxBodyBytes?, maxProtobufDepth? })`: an OTLP/HTTP receiver.
 - `flush()`: sends the buffer now.
 - `pending()`: the number of buffered rows per signal.
 
 `handleOtlpRequest` behaves as OTLP/HTTP specifies:
 
-- It returns 200 with `{}` when all records are accepted.
-- It returns 200 with `{"partialSuccess": {...}}` when the mapping refused some records.
+- It accepts `application/json` and `application/x-protobuf` bodies, and answers in the same content type.
+- It returns 200 with an empty export response (`{}` in JSON) when all records are accepted.
+- It returns 200 with a `partialSuccess` export response when the mapping refused some records.
 - It returns 400 for a malformed body, 404 for an unknown path, 405 for a method other than POST, and 413 when the
-  body is too large (4 MiB by default, after decompression).
-- It returns 415 for a content type other than `application/json`. Protobuf is not supported.
-- It accepts `gzip` and `deflate` request bodies.
+  body is too large (4 MiB by default, after decompression). Error bodies are a `google.rpc.Status`, in protobuf for a
+  protobuf request.
+- It returns 415 for any other content type, and for a content encoding other than `gzip`, `deflate` or none.
+
+### OTLP/HTTP protobuf
+
+`decodeOtlpProtobuf(signal, bytes, { maxBytes?, maxDepth? })` reads an `ExportLogsServiceRequest`,
+`ExportTraceServiceRequest` or `ExportMetricsServiceRequest`. It returns what `JSON.parse` returns for the OTLP/HTTP
+JSON form of the same request, and the rest of the library works on that object:
+
+- Field names are the OTLP JSON names (`resourceSpans`, `timeUnixNano`, ...).
+- Trace and span ids are lowercase hex. `bytesValue` is standard base64.
+- 64-bit integers are decimal strings. 32-bit integers, enums and doubles are numbers.
+- A field that is not on the wire is not in the object. The presence of oneof members (`AnyValue`, `asInt` /
+  `asDouble`, the metric type) and of `optional` fields (`sum`, `min`, `max`) is kept.
+
+It covers resources, scopes, attributes (`AnyValue` with arrays, kvlists and bytes), log records, spans with events,
+links and status, and metrics of all five types with every data point field and exemplars. The field numbers are
+those of [opentelemetry-proto](https://github.com/open-telemetry/opentelemetry-proto) **v1.10.0**, the version
+TeleScope v0.4.1 builds with (its `pdata` v1.56.0 requires `go.opentelemetry.io/proto/slim/otlp` v1.10.0).
+
+It follows protobuf's decoding rules: it skips unknown fields (groups too), reads packed and unpacked repeated scalars,
+merges a repeated singular message, and keeps the last oneof member. Input is untrusted:
+
+- Every varint, length and fixed-size value is checked against the end of its enclosing message.
+- Input over `maxBytes` (default 4 MiB, the same as `maxBodyBytes`) is refused.
+- Nesting deeper than `maxDepth` (default 64) is refused. OTLP needs about 10 levels, plus 2 for each nested
+  `AnyValue` array or kvlist.
+- Any problem throws `OtlpDecodeError` with the cause and the byte offset, for example
+  `otlp: bad protobuf: length past end of message at byte 1`. `handleOtlpRequest` turns it into a 400.
+
+### zstd
+
+TeleScope sends ScopeDB appends compressed with zstd. **The Workers runtime has no zstd `CompressionStream`.** It
+supports only `gzip`, `deflate` and `deflate-raw`, as the
+[Cloudflare docs](https://developers.cloudflare.com/workers/runtime-apis/web-standards/) say. This was checked in
+local workerd (wrangler 4.132.0, workerd 2026-11-23, and wrangler 4.173.1, workerd 2026-12-08):
+`new CompressionStream('zstd')` throws `TypeError: The compression format must be either 'deflate', 'deflate-raw' or
+'gzip'`. Node.js 26 has no zstd `CompressionStream` either.
+
+But Workers' `node:zlib` (with `nodejs_compat`, which is on by default from compatibility date 2026-08-04) has a native
+`zstdCompressSync`. Pass it as `compress`:
+
+```ts
+import { zstdCompressSync } from 'node:zlib'; // wrangler.jsonc: "compatibility_flags": ["nodejs_compat"]
+
+createSink({ endpoint, apiKey, database: 'telemetry', compress: (body) => zstdCompressSync(body) }); // encoding: zstd
+```
+
+No package is needed. Without `nodejs_compat`, pass any other zstd encoder, for example one from a WebAssembly zstd
+package. An async encoder is fine. Without `compress`, the library uses `CompressionStream('zstd')` if a future
+runtime supports it (`nativeZstdAvailable()` tells you). Otherwise it uses gzip, which ScopeDB also accepts.
+`resolveEncoding(options)` gives the encoding an append will use.
 
 ### Mappings
 
@@ -193,6 +249,11 @@ Apart from the query string, nothing is redacted by default. Use `transform` to 
 - **Records**: for each signal, the records made from TeleScope's golden OTLP input
   (`scopedbexporter/testdata/golden/v1`) are compared with the golden records. Both are serialized as Go's
   `json.Marshal` would write them, and the bytes must be identical.
+- **Protobuf**: each golden OTLP input is encoded to protobuf, with protobufjs and the opentelemetry-proto v1.10.0
+  `.proto` files (copied unchanged into `test/fixtures/opentelemetry-proto`). `decodeOtlpProtobuf` decodes it. The
+  records must be byte-identical to the golden records. The NDJSON rows must be byte-identical to the rows the JSON
+  path makes. The same check runs on extra inputs that reach values the golden files do not: uint64 and int64 extremes,
+  nested arrays and kvlists, bytes, `-0` and empty messages.
 - **Rows**: the default mapping, applied to the same input, must give TeleScope's golden v0.2 rows
   (`testdata/golden/v0.2`). Every column except `record` must match byte for byte. `record` is checked with
   TeleScope's own containment rule. `row_id` must equal `sha256("<signal>\0" + json.Marshal(record))`.
@@ -204,14 +265,20 @@ would produce.
 
 ## Limits and differences from TeleScope
 
-- **JSON only.** OTLP/HTTP protobuf and gRPC are not supported.
+- **OTLP/HTTP only.** JSON and protobuf are supported. gRPC is not.
+- **Protobuf details.** `AnyValue.string_value_strindex`, `KeyValue.key_strindex` (profiles dictionary references) and
+  `Resource.entity_refs` are skipped: TeleScope's mapping does not use them for logs, traces or metrics. A NaN or
+  infinite double is refused with a 400, as the JSON path refuses `"NaN"`. TeleScope could not write such a record
+  either: Go's `json.Marshal` fails on it.
+- **Request bodies** can be gzip or deflate, but not zstd. A zstd-compressed OTLP request gets 415.
 - **No durable queue and no retry.** Rows wait in the isolate's memory for up to `flushMs`. A failed append is
   reported to `onError` and dropped. If the isolate is evicted before the flush, buffered rows are lost. Delivery is
   at most once. TeleScope has a file queue and retries.
 - **The OTLP response is sent before delivery.** `handleOtlpRequest` answers when the rows are buffered, so the
   sender never sees ScopeDB errors.
-- **gzip instead of zstd.** TeleScope compresses with zstd by default. Workers cannot produce zstd, so this library
-  uses gzip, which ScopeDB also accepts.
+- **zstd needs an encoder.** TeleScope compresses with zstd by default. Workers' `CompressionStream` cannot produce
+  zstd, so the default here is gzip, which ScopeDB also accepts. Pass `compress` (for example `node:zlib`'s
+  `zstdCompressSync`) to send zstd. See [zstd](#zstd).
 - **Table routes.** TeleScope accepts `table`, `schema.table` or `database.schema.table`. This library resolves the
   missing parts from `database` and `schema` itself.
 - **Not ported**: TeleScope's processors and batching knobs, sample inspection, table-schema compatibility checks,
@@ -232,4 +299,5 @@ npm run build     # dist/: ESM + .d.ts
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The mapping logic and the test fixtures come from
-ScopeDB TeleScope (Copyright ScopeDB, Inc., Apache-2.0).
+ScopeDB TeleScope (Copyright ScopeDB, Inc., Apache-2.0). The protobuf field definitions come from opentelemetry-proto
+(Copyright The OpenTelemetry Authors, Apache-2.0).

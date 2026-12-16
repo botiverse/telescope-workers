@@ -16,3 +16,13 @@ The test fixtures in test/fixtures/telescope/ are TeleScope's golden files
 (scopedbexporter/testdata/golden/), and test/reference/*.yaml are TeleScope's
 deploy/telescope.v0.2-compatible.yaml and deploy/telescope.example.yaml,
 all copied unchanged from TeleScope v0.4.1.
+
+This product includes software derived from OpenTelemetry Protocol (opentelemetry-proto)
+(https://github.com/open-telemetry/opentelemetry-proto), version v1.10.0,
+Copyright The OpenTelemetry Authors, licensed under the Apache License, Version 2.0.
+
+  - src/protobuf.ts  the OTLP message field numbers and types are taken from opentelemetry-proto's
+                     common, resource, logs, trace, metrics and collector/*_service .proto files
+
+The .proto files in test/fixtures/opentelemetry-proto/ (with its LICENSE) are copied unchanged
+from opentelemetry-proto v1.10.0 and are used only by the tests.

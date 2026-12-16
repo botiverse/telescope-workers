@@ -4,8 +4,9 @@
 //   POST <endpoint>/v1/catalog/databases/<database>/schemas/<schema>/tables/<table>/ingest
 //   Authorization: Bearer <apiKey>
 //   Content-Type: application/x-ndjson
-//   Content-Encoding: gzip (default) or none. TeleScope defaults to zstd, which Workers cannot produce; gzip is the
-//   other codec goscopedb supports.
+//   Content-Encoding: zstd (TeleScope's default), gzip, or none. Workers' CompressionStream has no zstd (it supports
+//   gzip, deflate and deflate-raw), so zstd needs a `compress` function from the caller (node:zlib's zstdCompressSync
+//   under nodejs_compat, or a wasm encoder); the library uses a native CompressionStream('zstd') if a runtime has one.
 //   Body: one Go-JSON row per line, each line ending in "\n".
 //   Success: 200 {"status":"committed","num_rows_inserted":<rows sent>}
 // The endpoint is a base URL; its path is kept. Nothing here reads the environment: credentials are passed in.
@@ -76,16 +77,56 @@ export interface ScopeDBOptions extends BatchLimits {
   endpoint: string;
   /** Sent as `Authorization: Bearer <apiKey>`. */
   apiKey: string;
-  /** Request body encoding, default "gzip". */
-  encoding?: 'gzip' | 'identity';
+  /**
+   * Request body encoding (the Content-Encoding header). Default: "zstd" when `compress` is given or the runtime's
+   * CompressionStream supports zstd, else "gzip".
+   */
+  encoding?: ContentEncoding;
+  /**
+   * A zstd encoder, used for encoding "zstd" (for example `(b) => zstdCompressSync(b)` from node:zlib with
+   * nodejs_compat). Without it, "zstd" needs a native CompressionStream('zstd').
+   */
+  compress?: Compressor;
   /** Per-request timeout in ms, default 20000 (TeleScope's delivery.timeout). */
   timeoutMs?: number;
   /** fetch to use, default the global one. */
   fetch?: typeof fetch;
 }
 
-async function gzip(text: string): Promise<ArrayBuffer> {
-  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+export type ContentEncoding = 'zstd' | 'gzip' | 'identity';
+/** Compresses a whole body; may be sync or async. */
+export type Compressor = (data: Uint8Array) => Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer>;
+const ENCODINGS: readonly ContentEncoding[] = ['zstd', 'gzip', 'identity'];
+// The type libraries list only the formats they know of; the format is checked at run time.
+const newCompressionStream = (format: string) =>
+  new (CompressionStream as unknown as new (format: string) => ReadableWritablePair<Uint8Array, Uint8Array>)(format);
+
+/** Whether this runtime's CompressionStream accepts "zstd". (workerd and Node.js do not, as of late 2026.) */
+export function nativeZstdAvailable(): boolean {
+  try {
+    newCompressionStream('zstd');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The encoding an append will use for these options. Throws when `encoding` is unknown, or is "zstd" with neither a
+ * `compress` function nor a native zstd CompressionStream.
+ */
+export function resolveEncoding(opts: Pick<ScopeDBOptions, 'encoding' | 'compress'>): ContentEncoding {
+  const e = opts.encoding ?? (opts.compress || nativeZstdAvailable() ? 'zstd' : 'gzip');
+  if (!ENCODINGS.includes(e)) throw new Error(`encoding must be one of ${ENCODINGS.join(', ')}, not ${JSON.stringify(e)}`);
+  if (e === 'zstd' && !opts.compress && !nativeZstdAvailable()) {
+    throw new Error('encoding "zstd" needs a `compress` function: this runtime\'s CompressionStream has no zstd');
+  }
+  return e;
+}
+
+async function compressBody(text: string, encoding: 'zstd' | 'gzip', compress?: Compressor): Promise<Uint8Array | ArrayBuffer> {
+  if (encoding === 'zstd' && compress) return compress(new TextEncoder().encode(text));
+  const stream = new Blob([text]).stream().pipeThrough(newCompressionStream(encoding));
   return new Response(stream).arrayBuffer();
 }
 
@@ -95,16 +136,16 @@ async function gzip(text: string): Promise<ArrayBuffer> {
  */
 export async function appendNdjson(opts: ScopeDBOptions, ref: TableRef, body: string, rows: number): Promise<string | null> {
   if (!opts.endpoint || !opts.apiKey) return 'endpoint or apiKey not set';
-  const identity = opts.encoding === 'identity';
   try {
+    const encoding = resolveEncoding(opts);
     const r = await (opts.fetch ?? fetch)(ingestUrl(opts.endpoint, ref), {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.apiKey}`,
         'content-type': 'application/x-ndjson',
-        ...(identity ? {} : { 'content-encoding': 'gzip' }),
+        ...(encoding === 'identity' ? {} : { 'content-encoding': encoding }),
       },
-      body: identity ? body : await gzip(body),
+      body: encoding === 'identity' ? body : await compressBody(body, encoding, opts.compress),
       signal: AbortSignal.timeout(opts.timeoutMs ?? 20_000),
     });
     const text = await r.text();

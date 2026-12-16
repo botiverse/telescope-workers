@@ -1,7 +1,10 @@
 // A minimal sink Worker built on telescope-workers:
-//   fetch: an OTLP/HTTP JSON receiver (POST /v1/logs, /v1/traces, /v1/metrics), guarded by a bearer token;
+//   fetch: an OTLP/HTTP receiver (POST /v1/logs, /v1/traces, /v1/metrics; JSON or protobuf), guarded by a bearer token;
 //   tail:  console output, exceptions and failed invocations of the Workers that list this one in tail_consumers.
-// Rows go to ScopeDB tables <SCOPEDB_DATABASE>.otel.logs / .traces / .metrics with TeleScope's v0.2-compatible mapping.
+// Rows go to ScopeDB tables <SCOPEDB_DATABASE>.otel.logs / .traces / .metrics with TeleScope's v0.2-compatible mapping,
+// zstd-compressed as TeleScope sends them. Workers' CompressionStream has no zstd, but node:zlib (nodejs_compat, see
+// wrangler.jsonc) has a native zstdCompressSync; it is passed to the sink as its `compress` function.
+import { zstdCompressSync } from 'node:zlib';
 import { createSink, type Sink } from 'telescope-workers';
 
 interface Env {
@@ -19,6 +22,7 @@ function getSink(env: Env): Sink {
     apiKey: env.SCOPEDB_API_KEY,
     database: env.SCOPEDB_DATABASE,
     flushMs: 1000,
+    compress: (body) => zstdCompressSync(body), // encoding defaults to zstd when `compress` is given
     tail: {
       environment: 'production',
       // redact e-mail addresses from tail messages; drop noisy lines

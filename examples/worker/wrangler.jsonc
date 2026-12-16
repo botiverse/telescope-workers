@@ -1,5 +1,5 @@
 {
-  // The sink Worker: an OTLP/HTTP JSON receiver (POST /v1/logs, /v1/traces, /v1/metrics) and a tail consumer,
+  // The sink Worker: an OTLP/HTTP (JSON or protobuf) receiver (POST /v1/logs, /v1/traces, /v1/metrics) and a tail consumer,
   // writing to ScopeDB tables <SCOPEDB_DATABASE>.otel.{logs,traces,metrics}.
   //
   // Secrets: never in this file. Set them with
@@ -11,6 +11,8 @@
   "name": "telescope-sink",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
+  // node:zlib's zstdCompressSync, used to zstd-compress ScopeDB appends (on by default from 2026-08-04; kept explicit)
+  "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "vars": {
     "SCOPEDB_DATABASE": "telemetry"
