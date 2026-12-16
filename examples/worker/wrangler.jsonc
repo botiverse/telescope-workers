@@ -1,0 +1,21 @@
+{
+  // The sink Worker: an OTLP/HTTP JSON receiver (POST /v1/logs, /v1/traces, /v1/metrics) and a tail consumer,
+  // writing to ScopeDB tables <SCOPEDB_DATABASE>.otel.{logs,traces,metrics}.
+  //
+  // Secrets: never in this file. Set them with
+  //   npx wrangler secret put SCOPEDB_ENDPOINT   (base URL of the ScopeDB workspace)
+  //   npx wrangler secret put SCOPEDB_API_KEY
+  //   npx wrangler secret put OTLP_TOKEN         (senders must send Authorization: Bearer <OTLP_TOKEN>)
+  // and, for `wrangler dev`, in a local .dev.vars file (git-ignored).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "telescope-sink",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "observability": { "enabled": true },
+  "vars": {
+    "SCOPEDB_DATABASE": "telemetry"
+  }
+
+  // The tail side: each *producer* Worker names this one in its own config (see producer.wrangler.jsonc):
+  //   "tail_consumers": [{ "service": "telescope-sink" }]
+}

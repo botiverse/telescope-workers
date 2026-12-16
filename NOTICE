@@ -1,0 +1,18 @@
+telescope-workers
+Copyright 2026 telescope-workers authors
+
+This product includes software derived from ScopeDB TeleScope
+(https://github.com/scopedb/telescope), version v0.4.1,
+Copyright 2026 ScopeDB, Inc., licensed under the Apache License, Version 2.0.
+
+The following parts are ported from TeleScope's scopedbexporter package:
+  - src/otlp.ts     OTLP -> telemetry record conversion
+                    (payload.go, mapper_logs.go, mapper_traces.go, mapper_metrics.go)
+  - src/mapping.ts  the mapping rule and plan semantics, source selectors, casts and row_id
+                    (mapping_rule.go, mapping_plan.go, payload.go)
+  - src/defaults.ts the default mapping, from deploy/telescope.v0.2-compatible.yaml
+
+The test fixtures in test/fixtures/telescope/ are TeleScope's golden files
+(scopedbexporter/testdata/golden/), and test/reference/*.yaml are TeleScope's
+deploy/telescope.v0.2-compatible.yaml and deploy/telescope.example.yaml,
+all copied unchanged from TeleScope v0.4.1.

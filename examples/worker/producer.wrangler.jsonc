@@ -1,0 +1,8 @@
+{
+  // Any Worker whose console output, exceptions and failed invocations should land in ScopeDB:
+  // list the sink as a tail consumer. No code change in the producer is needed.
+  "name": "my-app",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "tail_consumers": [{ "service": "telescope-sink" }]
+}
