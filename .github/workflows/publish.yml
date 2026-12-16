@@ -1,0 +1,147 @@
+name: Publish to npm
+
+# Publishes telescope-workers to npm by trusted publishing (OIDC): no npm token anywhere. npm trusts exactly this
+# file (publish.yml) in botiverse/telescope-workers with GitHub Environment `npm`
+# (`npm trust github telescope-workers --file publish.yml --repo botiverse/telescope-workers --env npm --allow-publish`).
+# Run it from the Actions tab on main with the version to publish.
+#
+# Two jobs: `build` (no id-token, no environment) installs, tests, type-checks, builds and packs the tarball;
+# `publish` (environment `npm`, id-token) verifies that exact tarball and runs only `npm publish` on it, with
+# provenance (the repository is public). The checked-in package.json keeps "private": true; the staged copy drops it
+# and takes the version from the input. Inputs reach the shell as environment variables only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (semver, e.g. 0.1.0; a prerelease such as 0.2.0-rc.1 goes to dist-tag next)"
+        required: true
+        type: string
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PKG_NAME: telescope-workers
+  VERSION: ${{ inputs.version }}
+  # Trusted publishing needs npm 11.5.1 or later.
+  NPM_VERSION: 11.21.2
+  REPOSITORY_URL: git+https://github.com/botiverse/telescope-workers.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tarball-sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Check the ref and the inputs
+        run: |
+          set -eu
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::publish from main only (this run is on $GITHUB_REF)"; exit 1
+          fi
+          case "$VERSION" in *[!0-9A-Za-z.-]*) echo "::error::unexpected characters in the version input"; exit 1 ;; esac
+          printf %s "$VERSION" | grep -Eqx \
+            '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?' \
+            || { echo "::error::version is not semver (MAJOR.MINOR.PATCH[-PRERELEASE])"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install, test, type-check and build
+        run: |
+          set -eu
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run typecheck
+          npm run build
+      - name: Stage and pack the package
+        id: pack
+        run: |
+          set -eu
+          stage="$RUNNER_TEMP/npm-package"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp -R package.json README.md LICENSE NOTICE dist "$stage/"
+          # shellcheck disable=SC2016 # the ${...} below are JavaScript's
+          STAGE="$stage" node -e '
+            const fs = require("fs"), p = process.env.STAGE + "/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            if (pkg.name !== process.env.PKG_NAME) { console.error(`::error::name is ${pkg.name}`); process.exit(1); }
+            delete pkg.private; delete pkg.scripts; delete pkg.devDependencies;
+            if ("publishConfig" in pkg) { console.error("::error::package.json must not set publishConfig"); process.exit(1); }
+            pkg.version = process.env.VERSION;
+            pkg.repository = { type: "git", url: process.env.REPOSITORY_URL };
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");'
+          cat "$stage/package.json"
+          mkdir -p "$RUNNER_TEMP/npm-pack"
+          (cd "$stage" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-pack")
+          mv "$RUNNER_TEMP"/npm-pack/*.tgz "$RUNNER_TEMP/npm-pack/package.tgz"
+          tar -tzf "$RUNNER_TEMP/npm-pack/package.tgz"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/npm-pack/package.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: npm-package-${{ github.run_id }}-${{ steps.pack.outputs.sha256 }}
+          path: ${{ runner.temp }}/npm-pack/
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install npm
+        run: |
+          set -eu
+          npm install -g --ignore-scripts --no-audit --no-fund "npm@$NPM_VERSION"
+          test "$(npm --version)" = "$NPM_VERSION"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: npm-package-${{ github.run_id }}-${{ needs.build.outputs.tarball-sha256 }}
+          path: ${{ runner.temp }}/npm-pack/
+          fail-on-cache-miss: true
+      - name: Verify the package and the registry
+        env:
+          WANT_SHA256: ${{ needs.build.outputs.tarball-sha256 }}
+        run: |
+          set -eu
+          printf '%s  %s\n' "$WANT_SHA256" "$RUNNER_TEMP/npm-pack/package.tgz" | sha256sum -c -
+          npm view "$PKG_NAME" versions dist-tags --json > "$RUNNER_TEMP/npm.json"
+          # shellcheck disable=SC2016
+          node -e '
+            const npm = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const { PKG_NAME, VERSION } = process.env, versions = [].concat(npm.versions ?? []);
+            const fail = (m) => { console.error("::error::" + m); process.exit(1); };
+            if (versions.includes(VERSION)) fail(`${PKG_NAME}@${VERSION} is already on npm`);
+            const latest = npm["dist-tags"]?.latest, num = (v) => v.split("-")[0].split(".").map(Number);
+            if (!VERSION.includes("-") && latest) {
+              const [a, b] = [num(VERSION), num(latest)], d = a.map((x, i) => x - b[i]).find((x) => x !== 0) ?? 0;
+              if (d < 0) fail(`${VERSION} is below latest ${latest}`);
+            }
+            console.log(`on npm: ${versions.join(", ")} (latest ${latest})`);' "$RUNNER_TEMP/npm.json"
+      - name: npm publish
+        run: |
+          set -eu
+          case "$VERSION" in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish "$RUNNER_TEMP/npm-pack/package.tgz" --access public --provenance --ignore-scripts --tag "$tag"
+          for _ in 1 2 3 4 5 6; do
+            got=$(npm view "$PKG_NAME@$VERSION" version 2>/dev/null || true)
+            [ "$got" = "$VERSION" ] && break
+            sleep 10
+          done
+          [ "$got" = "$VERSION" ] || echo "::warning::npm does not show $VERSION yet"
+          echo "### Published $PKG_NAME@$VERSION (dist-tag $tag)" >> "$GITHUB_STEP_SUMMARY"
